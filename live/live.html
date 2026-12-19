@@ -1,0 +1,489 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>村の集会所 — 人狼ライブ観戦</title>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- 単一ファイル・外部 CDN 不使用。state.json を約1.5秒ごとに読みに行く。 -->
+<style>
+  :root {
+    --paper: #f6efe2;
+    --paper-2: #efe4cf;
+    --ink: #3b2f25;
+    --ink-soft: #6b5a49;
+    --wood: #7a5636;
+    --wood-dark: #553a22;
+    --moss: #6f8a5b;
+    --rose: #b5544a;
+    --dusk: #5b5a8c;
+    --gold: #c99a3c;
+    --card: rgba(255, 252, 245, 0.86);
+    --shadow: 0 2px 8px rgba(70, 45, 20, 0.15);
+    --portrait: 88px;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    color: var(--ink);
+    font-family: "Hiragino Mincho ProN", "Yu Mincho", "Noto Serif JP", "Noto Serif CJK JP", serif;
+    background:
+      radial-gradient(ellipse at 15% 10%, rgba(201,154,60,0.18), transparent 55%),
+      radial-gradient(ellipse at 85% 0%, rgba(111,138,91,0.16), transparent 50%),
+      radial-gradient(ellipse at 50% 100%, rgba(122,86,54,0.16), transparent 60%),
+      var(--paper);
+    display: flex; flex-direction: column;
+  }
+  header {
+    background: linear-gradient(180deg, var(--wood), var(--wood-dark));
+    color: #fbf3e4;
+    padding: 10px 16px;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px;
+    box-shadow: 0 2px 6px rgba(0,0,0,0.25);
+  }
+  header h1 { font-size: 1.15rem; margin: 0; letter-spacing: 0.08em; font-weight: 600; }
+  .badge {
+    font-size: 0.8rem; padding: 2px 10px; border-radius: 999px;
+    background: rgba(255,255,255,0.18); white-space: nowrap;
+  }
+  .badge.playing { background: var(--moss); }
+  .badge.done { background: var(--gold); color: var(--ink); }
+  .badge.none { background: rgba(255,255,255,0.18); }
+  .badge.offline { background: var(--rose); }
+  .spacer { flex: 1; }
+  .toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 0.85rem; cursor: pointer; user-select: none; }
+  .toggle input { accent-color: var(--gold); width: 16px; height: 16px; }
+
+  main {
+    flex: 1; min-height: 0;
+    display: grid;
+    grid-template-columns: minmax(220px, 340px) 1fr;
+    gap: 14px; padding: 14px;
+    max-width: 1280px; width: 100%; margin: 0 auto;
+  }
+  @media (max-width: 760px) {
+    main { grid-template-columns: 1fr; }
+    #side { max-height: none; }
+  }
+  #side { display: flex; flex-direction: column; gap: 12px; min-height: 0; overflow: auto; }
+  .panel {
+    background: var(--card); border-radius: 14px; box-shadow: var(--shadow);
+    padding: 12px; border: 1px solid rgba(122,86,54,0.18);
+  }
+  .panel h2 { font-size: 0.95rem; margin: 0 0 8px; color: var(--wood-dark); letter-spacing: 0.05em; }
+
+  /* 肖像画グリッド：人数に依存しない折り返し（10人以上でも崩れない） */
+  #players {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(calc(var(--portrait) + 4px), 1fr));
+    gap: 10px 8px;
+  }
+  .player { text-align: center; min-width: 0; position: relative; }
+  .portrait {
+    width: var(--portrait); height: var(--portrait); margin: 0 auto;
+    border-radius: 50%; overflow: hidden; position: relative;
+    background: radial-gradient(circle at 35% 30%, #fff8ea, #e2cfae);
+    border: 3px solid #fff8ea; box-shadow: 0 1px 4px rgba(70,45,20,0.3);
+    display: flex; align-items: center; justify-content: center;
+    font-size: 1.8rem; color: var(--wood);
+    transition: filter 0.6s, opacity 0.6s, box-shadow 0.3s;
+  }
+  .portrait img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .player.dead .portrait { filter: grayscale(1) contrast(0.9); opacity: 0.55; }
+  .player.dead .pname::after { content: " †"; color: var(--rose); }
+  .player.thinking .portrait { box-shadow: 0 0 0 3px var(--gold), 0 0 14px 4px rgba(201,154,60,0.6); }
+  .pname { font-size: 0.85rem; margin-top: 4px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pmodel { font-size: 0.68rem; color: var(--ink-soft); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, Menlo, Consolas, monospace; }
+  .prole {
+    display: inline-block; margin-top: 2px; font-size: 0.7rem; padding: 0 6px; border-radius: 6px;
+    background: var(--dusk); color: #fff;
+  }
+  .prole.wolf { background: var(--rose); }
+
+  #thinking {
+    display: none; align-items: center; gap: 10px;
+    padding: 10px 12px; border-radius: 12px; background: rgba(201,154,60,0.18);
+    border: 1px dashed var(--gold); font-size: 0.9rem;
+  }
+  #thinking.on { display: flex; }
+  .dots span { display: inline-block; width: 6px; height: 6px; margin: 0 1px; border-radius: 50%; background: var(--wood); animation: blink 1.2s infinite; }
+  .dots span:nth-child(2) { animation-delay: 0.2s; } .dots span:nth-child(3) { animation-delay: 0.4s; }
+  @keyframes blink { 0%, 80%, 100% { opacity: 0.2; } 40% { opacity: 1; } }
+
+  #meta { font-size: 0.78rem; color: var(--ink-soft); line-height: 1.6; }
+
+  /* タイムライン */
+  #timeline-wrap { min-height: 0; display: flex; flex-direction: column; }
+  #timeline {
+    flex: 1; min-height: 0; overflow-y: auto; padding: 6px 10px 40px;
+    scroll-behavior: smooth;
+  }
+  .entry { margin: 10px 0; }
+  .divider { text-align: center; margin: 22px 0 10px; color: var(--wood); font-size: 0.9rem; letter-spacing: 0.3em; }
+  .divider::before, .divider::after { content: "〜"; margin: 0 8px; opacity: 0.6; }
+  .speech { display: flex; gap: 10px; align-items: flex-start; }
+  .speech .mini {
+    flex: 0 0 44px; width: 44px; height: 44px; border-radius: 50%; overflow: hidden;
+    background: #ead9bb; border: 2px solid #fff8ea; display: flex; align-items: center; justify-content: center;
+    font-size: 1rem; color: var(--wood); box-shadow: 0 1px 3px rgba(70,45,20,0.25);
+  }
+  .speech .mini img { width: 100%; height: 100%; object-fit: cover; }
+  .speech.dead .mini { filter: grayscale(1); opacity: 0.6; }
+  .bubble-wrap { min-width: 0; max-width: min(46em, 100%); }   /* 発言の間延び防止 */
+  .who { font-size: 0.78rem; color: var(--ink-soft); margin: 0 0 2px 6px; }
+  .bubble {
+    position: relative; background: #fffdf8; border-radius: 4px 14px 14px 14px;
+    padding: 8px 12px; box-shadow: var(--shadow); line-height: 1.7;
+    border: 1px solid rgba(122,86,54,0.15);
+    white-space: pre-wrap; overflow-wrap: anywhere;
+  }
+  .announce {
+    text-align: center; margin: 14px auto; max-width: 40em;
+    background: linear-gradient(180deg, #fff6df, #f5e6c4); border: 1px solid rgba(201,154,60,0.5);
+    border-radius: 12px; padding: 10px 14px; box-shadow: var(--shadow); line-height: 1.7;
+  }
+  .announce .icon { margin-right: 6px; }
+  .vote {
+    background: rgba(91,90,140,0.08); border-left: 4px solid var(--dusk);
+    border-radius: 8px; padding: 8px 10px; max-width: 46em;
+  }
+  .vote .label { font-size: 0.8rem; color: var(--dusk); margin-bottom: 4px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip { font-size: 0.82rem; background: #fff; border-radius: 999px; padding: 2px 10px; border: 1px solid rgba(91,90,140,0.3); white-space: nowrap; }
+  .execute {
+    background: rgba(181,84,74,0.1); border-left: 4px solid var(--rose);
+    border-radius: 8px; padding: 8px 10px; max-width: 46em; line-height: 1.7;
+  }
+  .plain { color: var(--ink-soft); font-size: 0.88rem; max-width: 46em; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .night {
+    background: rgba(40,38,80,0.85); color: #e9e6ff; border-radius: 10px; padding: 6px 10px;
+    font-size: 0.82rem; max-width: 46em; border: 1px dashed #9b98d6;
+  }
+  .night .tag { font-size: 0.7rem; background: #9b98d6; color: #1f1d40; border-radius: 4px; padding: 0 5px; margin-right: 6px; }
+  .result {
+    text-align: center; margin: 22px auto; max-width: 36em; padding: 14px;
+    border-radius: 14px; background: linear-gradient(180deg, #fff3cf, #f1d996);
+    border: 1px solid var(--gold); box-shadow: var(--shadow); font-size: 1.05rem;
+  }
+  #empty {
+    margin: auto; text-align: center; color: var(--ink-soft); padding: 40px 20px; line-height: 2;
+  }
+  #empty .big { font-size: 1.3rem; color: var(--wood-dark); }
+  .hidden { display: none !important; }
+  #newer {
+    position: sticky; bottom: 8px; margin: 0 auto; display: none; width: max-content;
+    background: var(--wood); color: #fff; border: 0; border-radius: 999px; padding: 4px 14px;
+    font: inherit; font-size: 0.82rem; cursor: pointer; box-shadow: var(--shadow);
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>村の集会所</h1>
+  <span id="status" class="badge none">接続中…</span>
+  <span id="day" class="badge hidden"></span>
+  <span class="spacer"></span>
+  <label class="toggle" title="役職と夜の行動を表示します"><input type="checkbox" id="spoiler"> ネタバレ表示</label>
+  <label class="toggle"><input type="checkbox" id="autoscroll" checked> 自動スクロール</label>
+</header>
+
+<main>
+  <section id="side">
+    <div class="panel">
+      <h2>村人</h2>
+      <div id="players"></div>
+    </div>
+    <div id="thinking"><span class="dots"><span></span><span></span><span></span></span><span id="thinking-text"></span></div>
+    <div class="panel" id="meta"></div>
+  </section>
+
+  <section class="panel" id="timeline-wrap">
+    <div id="timeline">
+      <div id="empty"><div class="big">まだ試合が始まっていません</div>試合が始まると、ここに村の様子が流れます。</div>
+      <div id="entries"></div>
+      <button id="newer" type="button">新しい発言があります ↓</button>
+    </div>
+  </section>
+</main>
+
+<script>
+"use strict";
+// ===== 設定（ハーネスのログ書式に合わせてここだけ直せばよい） =====
+const POLL_MS = 1500;
+const STATE_URL = "state.json";
+const PORTRAIT_BASE = "/characters/";
+// 公開ログ1行の分類規則。上から順に試し、最初に合ったもので表示する。
+// 汎用の書式（「N日目の発言 名前：本文」など）と、werewolf10.py の実際の書式の両方を受け付ける。
+const LINE_RULES = [
+  { type: "speech",   re: /^(?:(\d+)日目の)?発言\s*(.+?)[：:]\s*([\s\S]*)$/, day: 1, who: 2, text: 3 },
+  { type: "morning",  re: /^(?:(\d+)日目の)?朝[：:]\s*([\s\S]*)$/, day: 1, text: 2 },
+  // werewolf10.py の書式: 投票は1人1行「X は Y に投票しました。」
+  { type: "vote",     re: /^(.+?) は (.+?) に投票しました。$/, who: 1, text: 2 },
+  { type: "vote",     re: /^(?:(\d+)日目の)?投票[：:]\s*([\s\S]*)$/, day: 1, text: 2 },
+  // werewolf10.py の書式: 処刑は「投票の結果、X が処刑されました。…」の1行
+  { type: "execute",  re: /^投票の結果、[\s\S]*?が処刑されました[\s\S]*$/, text: 0 },
+  { type: "execute",  re: /^(?:(\d+)日目の)?処刑[：:]\s*([\s\S]*)$/, day: 1, text: 2 },
+  // werewolf10.py の書式: 議論開始の案内も朝の発表と同じカードで出す
+  { type: "morning",  re: /^(?:(\d+)日目の)?議論を始めます[\s\S]*$/, day: 1, text: 0 },
+  { type: "morning",  re: /^【?(\d+)日目】?\s*朝[\s\S]*$/, day: 1, text: 0 },
+];
+const WOLF_ROLE_WORDS = ["人狼", "狼", "werewolf", "wolf"];
+
+// ===== 状態 =====
+const $ = (id) => document.getElementById(id);
+const els = {
+  status: $("status"), day: $("day"), players: $("players"), thinking: $("thinking"),
+  thinkingText: $("thinking-text"), meta: $("meta"), timeline: $("timeline"),
+  entries: $("entries"), empty: $("empty"), spoiler: $("spoiler"), autoscroll: $("autoscroll"), newer: $("newer"),
+};
+let state = null;          // 最後に読めた state.json
+let renderedGame = null;   // 描画中の game_id
+let renderedLines = 0;     // 描画済みの公開ログ行数
+let renderedNight = 0;     // 描画済みの夜行動数
+let lastDay = null;
+let thinkingKey = null, thinkingSeenAt = 0, thinkingBase = 0;
+let offline = false;
+
+function loadPref(key, def) { try { const v = localStorage.getItem("wwlive." + key); return v === null ? def : v === "1"; } catch (e) { return def; } }
+function savePref(key, v) { try { localStorage.setItem("wwlive." + key, v ? "1" : "0"); } catch (e) {} }
+els.spoiler.checked = loadPref("spoiler", false);     // 既定は OFF
+els.autoscroll.checked = loadPref("autoscroll", true);
+els.spoiler.addEventListener("change", () => { savePref("spoiler", els.spoiler.checked); fullRender(); });
+els.autoscroll.addEventListener("change", () => { savePref("autoscroll", els.autoscroll.checked); if (els.autoscroll.checked) scrollToEnd(); });
+els.newer.addEventListener("click", () => scrollToEnd());
+els.timeline.addEventListener("scroll", () => { if (nearBottom()) els.newer.style.display = "none"; });
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined && text !== null) e.textContent = String(text);   // 文字列は必ず textContent（HTML として解釈しない）
+  return e;
+}
+function playerMap() { const m = new Map(); for (const p of (state && state.players) || []) m.set(p.name, p); return m; }
+function initial(name) { return name ? Array.from(String(name))[0] : "?"; }
+function portraitNode(p, cls) {
+  const box = el("div", cls);
+  if (p && p.portrait) {
+    const img = document.createElement("img");
+    img.alt = p.name; img.loading = "lazy";
+    img.src = PORTRAIT_BASE + encodeURIComponent(p.portrait);
+    img.onerror = () => { img.remove(); box.textContent = initial(p.name); };
+    box.appendChild(img);
+  } else {
+    box.textContent = initial(p ? p.name : "?");
+  }
+  return box;
+}
+function isWolf(role) { const r = String(role || "").toLowerCase(); return WOLF_ROLE_WORDS.some((w) => r.includes(w.toLowerCase())); }
+
+function parseLine(line) {
+  const s = String(line);
+  for (const r of LINE_RULES) {
+    const m = s.match(r.re);
+    if (m) return { type: r.type, day: r.day ? m[r.day] : null, who: r.who ? m[r.who] : null, text: r.text ? m[r.text] : s, raw: s };
+  }
+  // 「名前：本文」「名前「本文」」の形で、名前が村人なら発言として扱う
+  const pm = playerMap();
+  let m = s.match(/^(.{1,20}?)[：:]\s*([\s\S]*)$/);
+  if (m && pm.has(m[1].trim())) return { type: "speech", who: m[1].trim(), text: m[2], raw: s };
+  m = s.match(/^(.{1,20}?)「([\s\S]*)」$/);
+  if (m && pm.has(m[1].trim())) return { type: "speech", who: m[1].trim(), text: m[2], raw: s };
+  return { type: "plain", text: s, raw: s };
+}
+
+function voteChips(text) {
+  const parts = String(text).split(/[、,]\s*/).filter(Boolean);
+  if (parts.length && parts.every((p) => /→|->/.test(p))) return parts;
+  return null;
+}
+
+function lineNode(line) {
+  const info = parseLine(line);
+  const frag = document.createDocumentFragment();
+  if (info.day && info.day !== lastDay) { frag.appendChild(el("div", "divider", info.day + "日目")); lastDay = info.day; }
+  const wrap = el("div", "entry");
+  if (info.type === "speech") {
+    const p = playerMap().get(info.who);
+    const row = el("div", "speech" + (p && !p.alive ? " dead" : ""));
+    row.appendChild(portraitNode(p || { name: info.who }, "mini"));
+    const bw = el("div", "bubble-wrap");
+    bw.appendChild(el("div", "who", info.who));
+    bw.appendChild(el("div", "bubble", info.text));
+    row.appendChild(bw);
+    wrap.appendChild(row);
+  } else if (info.type === "morning") {
+    const a = el("div", "announce");
+    a.appendChild(el("span", "icon", "☀"));
+    a.appendChild(document.createTextNode(info.raw));
+    wrap.appendChild(a);
+  } else if (info.type === "vote") {
+    const v = el("div", "vote");
+    v.appendChild(el("div", "label", "投票"));
+    const chips = voteChips(info.text);
+    if (chips) { const c = el("div", "chips"); for (const t of chips) c.appendChild(el("span", "chip", t)); v.appendChild(c); }
+    else if (info.who) { const c = el("div", "chips"); c.appendChild(el("span", "chip", info.who + " → " + info.text)); v.appendChild(c); }
+    else v.appendChild(el("div", null, info.text));
+    wrap.appendChild(v);
+  } else if (info.type === "execute") {
+    const x = el("div", "execute");
+    x.appendChild(document.createTextNode("⚖ " + info.raw));
+    wrap.appendChild(x);
+  } else {
+    wrap.appendChild(el("div", "plain", info.raw));
+  }
+  frag.appendChild(wrap);
+  return frag;
+}
+
+function nightNode(a) {
+  const n = el("div", "entry night");
+  n.appendChild(el("span", "tag", "夜の行動"));
+  const role = state && state.roles ? state.roles[a.player] : null;
+  n.appendChild(document.createTextNode(`${a.player}${role ? "（" + role + "）" : ""} → ${a.chosen === null || a.chosen === undefined ? "（なし）" : a.chosen}`));
+  return n;
+}
+
+function nearBottom() { const t = els.timeline; return t.scrollHeight - t.scrollTop - t.clientHeight < 60; }
+function scrollToEnd() { els.timeline.scrollTop = els.timeline.scrollHeight; els.newer.style.display = "none"; }
+
+// 公開ログと夜行動（ネタバレ ON のときだけ）を時系列に足していく
+function appendTimeline() {
+  const log = state.log || [];
+  const nights = els.spoiler.checked ? (state.night_actions || []) : [];
+  let added = false;
+  const flushNightsUpTo = (idx) => {
+    while (renderedNight < nights.length) {
+      const a = nights[renderedNight];
+      const at = (a.log_index === null || a.log_index === undefined) ? log.length : a.log_index;
+      if (at > idx) break;
+      els.entries.appendChild(nightNode(a)); renderedNight++; added = true;
+    }
+  };
+  for (let i = renderedLines; i < log.length; i++) {
+    flushNightsUpTo(i);
+    els.entries.appendChild(lineNode(log[i]));
+    renderedLines = i + 1; added = true;
+  }
+  flushNightsUpTo(log.length);
+  return added;
+}
+
+function renderResult() {
+  const old = document.getElementById("result-box");
+  if (old) old.remove();
+  if (state.status !== "done") return;
+  const box = el("div", "result");
+  box.id = "result-box";
+  let msg = state.aborted ? "試合は途中で終了しました" : "試合終了";
+  if (state.winner && els.spoiler.checked) msg += ` — ${state.winner}の勝利`;
+  else if (state.winner) msg += "（勝敗はネタバレ表示で確認できます）";
+  box.appendChild(el("div", null, msg));
+  box.appendChild(el("div", "plain", "次の試合が始まるのを待っています。"));
+  els.entries.appendChild(box);
+}
+
+function renderPlayers() {
+  els.players.textContent = "";
+  const t = state.thinking;
+  for (const p of state.players || []) {
+    const d = el("div", "player" + (p.alive ? "" : " dead") + (t && t.player === p.name ? " thinking" : ""));
+    if (p.persona) d.title = p.persona;
+    d.appendChild(portraitNode(p, "portrait"));
+    d.appendChild(el("div", "pname", p.name));
+    if (p.model) { const m = el("div", "pmodel", p.model); m.title = p.model; d.appendChild(m); }
+    if (els.spoiler.checked && state.roles && state.roles[p.name]) {
+      d.appendChild(el("span", "prole" + (isWolf(state.roles[p.name]) ? " wolf" : ""), state.roles[p.name]));
+    }
+    els.players.appendChild(d);
+  }
+}
+
+function renderMeta() {
+  const alive = (state.players || []).filter((p) => p.alive).length;
+  const total = (state.players || []).length;
+  const calls = (state.stats || []).length;
+  const fb = (state.stats || []).filter((s) => s && s.fallback).length;
+  const lines = [`生存 ${alive} / ${total}人`, `発言・行動 ${calls}回${fb ? `（うち代替 ${fb}回）` : ""}`];
+  if (state.seed !== null && state.seed !== undefined) lines.push(`seed ${state.seed}`);
+  if (state.updated_at) lines.push("更新 " + new Date(state.updated_at * 1000).toLocaleTimeString());
+  els.meta.textContent = "";
+  lines.forEach((l, i) => { if (i) els.meta.appendChild(document.createElement("br")); els.meta.appendChild(document.createTextNode(l)); });
+}
+
+function renderHeader() {
+  const s = offline ? "offline" : (state ? state.status : "none");
+  els.status.className = "badge " + s;
+  els.status.textContent = offline ? "サーバーに接続できません" : !state ? "試合なし" : s === "playing" ? "対戦中" : s === "done" ? "試合終了" : String(s);
+  if (lastDay) { els.day.textContent = lastDay + "日目"; els.day.classList.remove("hidden"); }
+  else els.day.classList.add("hidden");
+}
+
+// 考え中の経過秒はクライアント側で数える（初めて見えた時点のサーバー側経過 + その後のローカル経過）
+function updateThinking() {
+  const t = state && state.status === "playing" ? state.thinking : null;
+  if (!t) { thinkingKey = null; els.thinking.classList.remove("on"); return; }
+  const key = `${t.player}|${t.kind}|${t.since}`;
+  if (key !== thinkingKey) {
+    thinkingKey = key; thinkingSeenAt = Date.now();
+    thinkingBase = Math.max(0, (state.updated_at || t.since) - t.since);
+  }
+  const n = Math.floor(thinkingBase + (Date.now() - thinkingSeenAt) / 1000);
+  const what = t.kind === "discussion" ? "発言を" : t.kind === "action" ? "行動を" : "";
+  els.thinkingText.textContent = `${t.player}が${what}考え中…（経過 ${n} 秒）`;
+  els.thinking.classList.add("on");
+}
+
+function fullRender() {
+  els.entries.textContent = "";
+  renderedLines = 0; renderedNight = 0; lastDay = null;
+  renderedGame = state ? state.game_id : null;
+  render(true);
+}
+
+function render(forceScroll) {
+  renderHeader();
+  if (!state) {
+    els.empty.classList.remove("hidden");
+    els.players.textContent = ""; els.meta.textContent = ""; els.thinking.classList.remove("on");
+    return;
+  }
+  els.empty.classList.add("hidden");
+  if (state.game_id !== renderedGame || (state.log || []).length < renderedLines) { fullRender(); return; }
+  renderPlayers(); renderMeta(); updateThinking();
+  const resultBox = document.getElementById("result-box");
+  if (resultBox) resultBox.remove();
+  const added = appendTimeline();
+  renderResult();
+  renderHeader();
+  if (added || forceScroll) {
+    if (els.autoscroll.checked) scrollToEnd();               // ON のときは常に最新へ追従
+    else if (!nearBottom()) els.newer.style.display = "block";  // OFF のときは「新しい発言」ボタンだけ出す
+  }
+}
+
+async function poll() {
+  try {
+    const res = await fetch(STATE_URL + "?t=" + Date.now(), { cache: "no-store" });
+    if (res.status === 404) {                                 // state.json が無い＝試合なし
+      offline = false;
+      if (state !== null) { state = null; renderedGame = null; els.entries.textContent = ""; renderedLines = 0; renderedNight = 0; lastDay = null; }
+      render(false); return;
+    }
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const text = await res.text();
+    let next;
+    try { next = JSON.parse(text); } catch (e) { return; }   // 万一壊れていたら前の状態を保つ
+    offline = false;
+    if (!state || next.game_id !== state.game_id || (next.seq || 0) >= (state.seq || 0)) state = next;
+    render(false);
+  } catch (e) {
+    offline = true; renderHeader();
+  } finally {
+    setTimeout(poll, POLL_MS);
+  }
+}
+setInterval(() => { if (state) updateThinking(); }, 500);
+poll();
+</script>
+</body>
+</html>
