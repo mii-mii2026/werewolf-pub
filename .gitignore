@@ -1,0 +1,7 @@
+# 実行のたびにできるもの
+live/state.json
+live/.state-*.tmp
+werewolf10-log-*.md
+werewolf10-log-*.json
+__pycache__/
+*.pyc
