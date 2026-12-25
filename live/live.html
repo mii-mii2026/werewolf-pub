@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="ja">
+<html lang="ja" data-scenario="">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -22,6 +22,30 @@
     --shadow: 0 2px 8px rgba(70, 45, 20, 0.15);
     --portrait: 88px;
   }
+  /* 孤島編スキン：色変数を島パレット（砂・海・焚き火の橙）に差し替え、グラデーションを敷く */
+  body.island {
+    --paper: #efe6d0;
+    --paper-2: #e6d9bb;
+    --ink: #2b2a28;
+    --ink-soft: #55564f;
+    --wood: #2f6470;
+    --wood-dark: #1d414b;
+    --moss: #3f8a7a;
+    --rose: #b4492f;
+    --dusk: #3d5a80;
+    --gold: #e08a2e;
+    --card: rgba(250, 244, 228, 0.88);
+    --shadow: 0 2px 8px rgba(20, 40, 45, 0.25);
+    background:
+      linear-gradient(180deg, rgba(20, 40, 48, 0.28), rgba(20, 40, 48, 0.10) 40%, rgba(40, 25, 10, 0.30)),
+      var(--paper);
+  }
+  body.island header { background: linear-gradient(180deg, rgba(47,100,112,0.96), rgba(29,65,75,0.96)); }
+  body.island .panel { border-color: rgba(47,100,112,0.28); }
+  body.island .announce { background: linear-gradient(180deg, #fff1d6, #f6dcae); border-color: rgba(224,138,46,0.6); }
+  body.island .result { background: linear-gradient(180deg, #ffe9c4, #f2c985); }
+  body.island .night { background: rgba(18,38,52,0.88); }
+  body.island .player.thinking .portrait { box-shadow: 0 0 0 3px var(--gold), 0 0 14px 4px rgba(224,138,46,0.6); }
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; }
   body {
@@ -179,7 +203,7 @@
 </head>
 <body>
 <header>
-  <h1>村の集会所</h1>
+  <h1 id="h1">村の集会所</h1>
   <span id="status" class="badge none">接続中…</span>
   <span id="day" class="badge hidden"></span>
   <span class="spacer"></span>
@@ -190,7 +214,7 @@
 <main>
   <section id="side">
     <div class="panel">
-      <h2>村人</h2>
+      <h2 id="players-title">村人</h2>
       <div id="players"></div>
     </div>
     <div id="thinking"><span class="dots"><span></span><span></span><span></span></span><span id="thinking-text"></span></div>
@@ -199,7 +223,7 @@
 
   <section class="panel" id="timeline-wrap">
     <div id="timeline">
-      <div id="empty"><div class="big">まだ試合が始まっていません</div>試合が始まると、ここに村の様子が流れます。</div>
+      <div id="empty"><div class="big">まだ試合が始まっていません</div><span id="empty-text">試合が始まると、ここに村の様子が流れます。</span></div>
       <div id="entries"></div>
       <button id="newer" type="button">新しい発言があります ↓</button>
     </div>
@@ -220,14 +244,22 @@ const LINE_RULES = [
   // werewolf10.py の書式: 投票は1人1行「X は Y に投票しました。」
   { type: "vote",     re: /^(.+?) は (.+?) に投票しました。$/, who: 1, text: 2 },
   { type: "vote",     re: /^(?:(\d+)日目の)?投票[：:]\s*([\s\S]*)$/, day: 1, text: 2 },
-  // werewolf10.py の書式: 処刑は「投票の結果、X が処刑されました。…」の1行
-  { type: "execute",  re: /^投票の結果、[\s\S]*?が処刑されました[\s\S]*$/, text: 0 },
-  { type: "execute",  re: /^(?:(\d+)日目の)?処刑[：:]\s*([\s\S]*)$/, day: 1, text: 2 },
+  // werewolf10.py の書式: 村版は「投票の結果、X が処刑されました。…」、孤島版は「投票の結果、Xさんが追放されました。…」の1行
+  { type: "execute",  re: /^投票の結果、[\s\S]*?が(?:処刑|追放)されました[\s\S]*$/, text: 0 },
+  { type: "execute",  re: /^(?:(\d+)日目の)?(?:処刑|追放)[：:]\s*([\s\S]*)$/, day: 1, text: 2 },
   // werewolf10.py の書式: 議論開始の案内も朝の発表と同じカードで出す
   { type: "morning",  re: /^(?:(\d+)日目の)?議論を始めます[\s\S]*$/, day: 1, text: 0 },
   { type: "morning",  re: /^【?(\d+)日目】?\s*朝[\s\S]*$/, day: 1, text: 0 },
 ];
-const WOLF_ROLE_WORDS = ["人狼", "狼", "werewolf", "wolf"];
+const WOLF_ROLE_WORDS = ["人狼", "狼", "人喰い", "werewolf", "wolf"];
+// シナリオ別の表示文言。シナリオは <html data-scenario>（live_server が WEREWOLF_SCENARIO から埋める）→ ?scenario= →
+// state.json の scenario の順に決まる（試合が始まれば state.json の値が最優先）。既定は村版。
+const THEMES = {
+  village: { title: "村の集会所 — 人狼ライブ観戦", h1: "村の集会所", players: "村人",
+             empty: "試合が始まると、ここに村の様子が流れます。" },
+  island:  { title: "浜辺のキャンプ — 人狼ライブ観戦・孤島編", h1: "浜辺のキャンプ", players: "漂流者たち",
+             empty: "試合が始まると、ここにキャンプの様子が流れます。" },
+};
 
 // ===== 状態 =====
 const $ = (id) => document.getElementById(id);
@@ -243,6 +275,20 @@ let renderedNight = 0;     // 描画済みの夜行動数
 let lastDay = null;
 let thinkingKey = null, thinkingSeenAt = 0, thinkingBase = 0;
 let offline = false;
+
+let scenario = null;
+function applyScenario(name) {
+  const key = THEMES[name] ? name : "village";
+  if (scenario === key) return;
+  scenario = key;
+  const t = THEMES[key];
+  document.title = t.title;
+  $("h1").textContent = t.h1;
+  $("players-title").textContent = t.players;
+  $("empty-text").textContent = t.empty;
+  document.body.classList.toggle("island", key === "island");
+}
+applyScenario(document.documentElement.dataset.scenario || new URLSearchParams(location.search).get("scenario") || "village");
 
 function loadPref(key, def) { try { const v = localStorage.getItem("wwlive." + key); return v === null ? def : v === "1"; } catch (e) { return def; } }
 function savePref(key, v) { try { localStorage.setItem("wwlive." + key, v ? "1" : "0"); } catch (e) {} }
@@ -475,6 +521,7 @@ async function poll() {
     try { next = JSON.parse(text); } catch (e) { return; }   // 万一壊れていたら前の状態を保つ
     offline = false;
     if (!state || next.game_id !== state.game_id || (next.seq || 0) >= (state.seq || 0)) state = next;
+    if (state && state.scenario) applyScenario(state.scenario);
     render(false);
   } catch (e) {
     offline = true; renderHeader();

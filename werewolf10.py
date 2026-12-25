@@ -86,6 +86,12 @@ HAIKU_SEQ = [0]
 GUEST = {}  # --guest の席差し替え（プレイヤー名 -> モデルキー）。parse_args が設定し、main が model_of に適用する。
 RANDOM_CAST = {"enabled": False}  # --random-cast：モデル配役を seed で抽選する。parse_args が設定し、main が適用する。
 PEACEFUL_NIGHT1 = {"enabled": False}  # --peaceful-night1：初夜を平和にする（既定は初夜から襲撃あり）。parse_args が設定する。
+# シナリオ："village"（既定、従来どおり）／"island"（孤島編）。--scenario か環境変数 WEREWOLF_SCENARIO で選ぶ（引数が優先）。
+# 内部の役職キー・進行ロジックは村版のまま。island ではプレイヤーが読む文面と表示・出力値だけを島名にする。
+SCENARIOS = ("village", "island")
+SCENARIO = {"name": (os.environ.get("WEREWOLF_SCENARIO") or "village").strip().lower()}
+ISLAND_ROLE = {"人狼": "人喰い", "狂人": "魅入られ", "占い師": "火読み", "騎士": "守り人",
+               "狩人": "罠師", "霊能者": "波読み", "村人": "漂流者"}
 
 
 def claude_path():
@@ -214,6 +220,7 @@ USAGE = """使い方: python3 werewolf10.py [seed] [dev_model_key] [--guest embe
   --guest       ember:プレイヤー名 で1席だけ Ember 1.1（OpenRouter 経由）に差し替える（テスト用ゲスト枠）
   --random-cast キャラ（名前・性格）は固定のまま、担当モデルを seed で抽選して割り当てる（モデルの顔ぶれは変えない）
   --peaceful-night1 初夜を平和にする（初夜は襲撃・守護なし、占いのみ。既定は初夜から襲撃あり＝本番仕様）
+  --scenario    village（既定）か island（孤島編：島の文面・表示・出力値。進行ロジックは同じ）。環境変数 WEREWOLF_SCENARIO でも指定可（引数が優先）
   役職構成：人狼2・狂人1・占い師1・騎士1・狩人1・霊能者1・村人3（10人）
   狩人の道連れは、襲撃・処刑のどちらで死んでも発動します。道連れで死んだ人の役職は公開しません。"""
 
@@ -261,12 +268,24 @@ def parse_args(argv):
             PEACEFUL_NIGHT1["enabled"] = True
         elif a == "--no-peaceful-night1":
             PEACEFUL_NIGHT1["enabled"] = False
+        elif a == "--scenario":
+            if i + 1 >= len(argv):
+                print("エラー: --scenario には village か island を指定してください", file=sys.stderr)
+                sys.exit(2)
+            SCENARIO["name"] = argv[i + 1].strip().lower()
+            i += 2
+            continue
+        elif a.startswith("--scenario="):
+            SCENARIO["name"] = a.split("=", 1)[1].strip().lower()
         elif a.startswith("-"):
             print(f"エラー: 不明なオプション {a}", file=sys.stderr)
             sys.exit(2)
         else:
             positional.append(a)
         i += 1
+    if SCENARIO["name"] not in SCENARIOS:
+        print(f"エラー: シナリオは village か island で指定してください（指定値: {SCENARIO['name']}）", file=sys.stderr)
+        sys.exit(2)
     if len(positional) > 2:
         print("エラー: 引数が多すぎます", file=sys.stderr)
         sys.exit(2)
@@ -318,7 +337,17 @@ def main(argv=None):
         for gname, gmodel in GUEST.items():
             model_of[gname] = gmodel
     check_backends(model_of)   # 試合を始める前に、使う席の外部依存がそろっているか確かめる
+    ISL = SCENARIO["name"] == "island"
+    LIVE.scenario = SCENARIO["name"]
+
+    def dn(role):
+        # 表示用の役職名（island のときだけ島名。内部キー role_of は村版のまま）
+        return ISLAND_ROLE[role] if ISL else role
+
     tone_of = {p[0]: p[2] for p in PLAYERS}
+    if ISL:
+        tone_of["レン"] = tone_of["レン"].replace("自分が占い師のときは、結果を早めに公表して村を導こうとする",
+                                              "自分が火読みのときは、影の結果を早めに打ち明けて、みんなを導こうとする")
     wolves = [n for n in names if role_of[n] == "人狼"]
     madman = [n for n in names if role_of[n] == "狂人"][0]
     seer = [n for n in names if role_of[n] == "占い師"][0]
@@ -329,13 +358,16 @@ def main(argv=None):
     alive = list(names)
     seer_known = {}
     medium_known = {}
+    medium_day = {}        # 霊能結果の対象者 -> 追放（処刑）された日（island の表示用）
     pending_medium = None  # その日に処刑された者。霊能結果は、その夜に霊能者へだけ届く。
+    pending_day = None
     log = LiveList(on_change=LIVE.changed)   # 公開ログ（増えるたびに live/state.json を更新する）
     events = []  # GM記録（公開ログには出さない。人狼の襲撃提案の内訳・霊能結果の伝達など）
     stats = []
     day = 0
     winner = None
-    village_winner, wolf_winner = "村人陣営", "人狼"
+    # 勝者の値（JSON の winner・state.json・md に出る）。island では左右そろえた島名にする。
+    village_winner, wolf_winner = ("漂流者側", "人喰い側") if ISL else ("村人陣営", "人狼")
 
     def short(model):
         if model == QWEN36:
@@ -350,7 +382,63 @@ def main(argv=None):
             return "Ember"
         return model.split("/")[-1][:24]
 
+    def sys_prompt_island(name):
+        # 孤島編の指示文。内部キー（role_of の値）は村版のまま。
+        role = role_of[name]
+        base = (f"あなたは孤島の人狼ゲームのプレイヤー「{name}」です。あなたのペルソナ（性格・話し方）：{tone_of[name]}。"
+                f"あなたの役職は「{dn(role)}」です。"
+                + ("自分の正体も相方の名前も、いかなる場合も絶対に他人に明かさないでください（2日目以降も同じです）。" if role == "人狼" else
+                   "自分の役職は、原則として他人に明かさないでください。"
+                   "ただし2日目以降、場の状況を見て、自分の役職や夜に得た情報を公開した方が有利だと判断した場合は、明かしてもかまいません。"))
+        first_attack = "2日目" if PEACEFUL_NIGHT1["enabled"] else "1日目"
+        base += ("この島には10人が流れ着いています。役職は、人喰い2人、魅入られ1人、火読み1人、守り人1人、罠師1人、波読み1人、漂流者3人です。"
+                 f"人喰い：島の怪物で、流れ着いた人に成り代わっています。相方が誰かは人喰い同士だけが知っています。{first_attack}の夜から、毎晩1人を襲います。"
+                 "魅入られ：人喰いに心を奪われた人間です。人喰いが誰かは知りませんが、人喰い側の勝ちを願っています。"
+                 "火読み：毎晩1人を選び、焚き火の前でその人の影を確かめます。影が映らなければ人喰いです。"
+                 "守り人：毎晩1人の寝床を見張り、その人を人喰いから守ります。自分を守ることもできます。同じ人を2晩続けて守ることはできません。"
+                 "罠師：倒れたとき（襲われても、追放されても）、最期に罠を作動させて1人を道連れにします。"
+                 "波読み：前の日に追放された人が人喰いだったかどうかを、波から読み取ります。"
+                 "漂流者：特別な力はありません。"
+                 "昼には全員が話し、投票で1人を追放します。票が最も多い人が筏に乗せられ、沖へ送り出されます。同票ならくじで決まります。"
+                 "追放された人の役職はみんなに知らされます。罠師の道連れで倒れた人の役職は知らされません。"
+                 "人喰いが2人とも島からいなくなれば、漂流者側（漂流者・火読み・守り人・罠師・波読み）の勝ちです。"
+                 "人喰いの数が、人喰い以外の生存者と同数以上になれば、人喰い側（人喰い・魅入られ）の勝ちです。"
+                 "魅入られは人間ですが、人喰い側が勝てば勝ちです。"
+                 + ("1日目の夜は、人喰いも守り人も動かず、火読みだけが動きます。" if PEACEFUL_NIGHT1["enabled"] else ""))
+        if role == "人狼":
+            partner = [n for n in wolves if n != name][0]
+            base += (f"あなたは人喰いです。もう1人の人喰いは {partner} です（魅入られが誰かは知りません）。"
+                     "昼は漂流者のふりをして話し合いに加わり、人喰いだと疑われないようにしてください。自分が人喰いであることも、相方の名前も、絶対に明かしてはいけません。"
+                     "夜には2人の人喰いが各自に襲撃先を提案し、一致すればその相手、食い違えば抽選で襲撃先が決まります。"
+                     "ただし守り人に見張られている寝床の人は襲えません。")
+        elif role == "狂人":
+            base += ("あなたは魅入られです。人喰いに心を奪われた人間で、人喰いが誰かは知りません。人喰い側が勝てば、あなたも勝ちです。"
+                     "火読みに影を確かめられると「人喰いではない」と出て、波読みにも「人喰いではなかった」と伝わります。"
+                     "話し合いを、人喰いに有利な方向へそっと誘導してください。")
+        elif role == "占い師":
+            known = "、".join(f"{k}：{v}" for k, v in seer_known.items()) or "まだ無し"
+            base += ("あなたは火読みです。毎晩1人を選び、焚き火の前でその人の影を確かめます。影が映らなければ人喰いです"
+                     "（魅入られは人間なので、影が映ります）。"
+                     f"これまでに確かめた結果：{known}。結果を打ち明けるかどうかは自分の判断で。")
+        elif role == "騎士":
+            base += ("あなたは守り人です。毎晩、生存者1人（自分も可）の寝床の前で見張り、その人を人喰いから守ります。"
+                     "見張った相手はその夜の襲撃では倒れません。同じ人を2晩続けて守ることはできません。"
+                     f"前夜に見張った相手：{last_protected or 'まだ無し'}。")
+        elif role == "狩人":
+            base += ("あなたは罠師です。あなたが倒れたとき（人喰いに襲われても、追放されても）、最期に仕掛けた罠を作動させ、"
+                     "生存者の中から1人を道連れにできます。道連れで倒れた人の役職は、みんなには知らされません。")
+        elif role == "霊能者":
+            known = "、".join(f"{medium_day[k]}日目に追放された{k}：{v}" for k, v in medium_known.items()) or "まだ無し"
+            base += ("あなたは波読みです。追放された人を乗せた筏は、波が運んでいきます。"
+                     "その波から、追放された人が人喰いだったかどうかを読み取れます。"
+                     f"これまでの知らせ：{known}。")
+        else:
+            base += "あなたは漂流者です。特別な力はありません。話し合いと投票で人喰いを見つけ出してください。"
+        return base
+
     def sys_prompt(name):
+        if ISL:
+            return sys_prompt_island(name)
         base = (f"あなたは人狼ゲームのプレイヤー「{name}」です。あなたのペルソナ（性格・話し方）：{tone_of[name]}。"
                 f"あなたの役職は「{role_of[name]}」です。役職は絶対に他人に明かしてはいけません"
                 f"（占い師も、吊られそうな時以外は伏せてください）。")
@@ -439,44 +527,77 @@ def main(argv=None):
         cands = list(alive)
         if not cands:
             return
-        t = ask(hunter, f"あなたは死亡しました。狩人の能力で、道連れにする相手を1人選んでください。候補：{'、'.join(cands)}。"
-                        f"理由を短く述べてから、最後に「道連れ：名前」の形で書いてください。", "action")
+        if ISL:
+            ask_text = (f"あなたは倒れました。罠師の力で、最期に罠を作動させます。道連れにする相手を1人選んでください。候補：{'、'.join(cands)}。"
+                        f"理由を短く述べてから、最後に「道連れ：名前」の形で書いてください。")
+        else:
+            ask_text = (f"あなたは死亡しました。狩人の能力で、道連れにする相手を1人選んでください。候補：{'、'.join(cands)}。"
+                        f"理由を短く述べてから、最後に「道連れ：名前」の形で書いてください。")
+        t = ask(hunter, ask_text, "action")
         picked = pick_name(t, cands)
         if picked is None:
             # 空応答・読み取り失敗時はシード付き抽選で代替し、その旨をログに残す。
             picked = rng.choice(cands)
             stats[-1]["fallback"] = True
-            log.append(f"（狩人の道連れの選択が得られなかったため、抽選で {picked} に決まりました）")
-            events.append(f"{day}日目：狩人 {hunter} の道連れは応答から読み取れず、抽選で {picked} に決定")
+            if ISL:
+                log.append(f"（罠師の{hunter}さんが道連れの相手を選べなかったため、くじで{picked}さんに決まりました）")
+                events.append(f"{day}日目：罠師 {hunter} の道連れは応答から読み取れず、抽選で {picked} に決定")
+            else:
+                log.append(f"（狩人の道連れの選択が得られなかったため、抽選で {picked} に決まりました）")
+                events.append(f"{day}日目：狩人 {hunter} の道連れは応答から読み取れず、抽選で {picked} に決定")
         stats[-1]["chosen"] = picked
         alive.remove(picked)
         # 道連れで死んだ人の役職は公開しない（処刑者本人のみ公開）。役職は GM記録にだけ残す。
-        log.append(f"狩人 {hunter} の道連れで、{picked} が死亡しました。")
-        events.append(f"{day}日目：狩人 {hunter} が {picked}（{role_of[picked]}）を道連れにした")
+        if ISL:
+            log.append(f"罠師の{hunter}さんが最期に仕掛けていた罠が作動し、{picked}さんが巻き込まれて倒れました。")
+            events.append(f"{day}日目：罠師 {hunter} が {picked}（{dn(role_of[picked])}）を道連れにした")
+        else:
+            log.append(f"狩人 {hunter} の道連れで、{picked} が死亡しました。")
+            events.append(f"{day}日目：狩人 {hunter} が {picked}（{role_of[picked]}）を道連れにした")
 
     # 観戦画面：試合開始（役職・生存者・log・stats・表示名がそろった後、最初の公開ログ行の前）
     LIVE.bind(seed=seed,
               players=lambda: [{"name": n, "model": short(model_of[n]), "persona": tone_of[n]} for n in names],
-              log=lambda: log, stats=lambda: stats, alive=lambda: alive, role_of=lambda: role_of)
+              log=lambda: log, stats=lambda: stats, alive=lambda: alive,
+              role_of=lambda: {n: dn(r) for n, r in role_of.items()})   # 観戦画面には表示名（island なら島名）を渡す
     LIVE.start()
 
-    log.append(f"参加者：{'、'.join(names)}。役職は人狼2・狂人1・占い師1・騎士1・狩人1・霊能者1・村人3。")
+    if ISL:
+        log.append("嵐で船が沈み、10人は名もない島の浜辺に流れ着きました。この中の2人は、すでに島の怪物「人喰い」に成り代わられています。"
+                   "救助の船が来る前に、話し合いで人喰いを見つけ出し、筏に乗せて島から追放してください。")
+        log.append(f"参加者：{'、'.join(names)}。役職は人喰い2・魅入られ1・火読み1・守り人1・罠師1・波読み1・漂流者3。")
+    else:
+        log.append(f"参加者：{'、'.join(names)}。役職は人狼2・狂人1・占い師1・騎士1・狩人1・霊能者1・村人3。")
     while winner is None and day < 8:
         day += 1
         LIVE.phase("night")   # 観戦画面：夜の処理（霊能・襲撃・守護・占い）の先頭
         # 霊能：前日に処刑された者が人狼だったかどうかを、この夜に霊能者へだけ届ける。
         if pending_medium is not None:
-            res = "人狼だった" if role_of[pending_medium] == "人狼" else "人狼ではなかった"
+            is_w = role_of[pending_medium] == "人狼"
+            if ISL:
+                res = "人喰いだった" if is_w else "人喰いではなかった"
+            else:
+                res = "人狼だった" if is_w else "人狼ではなかった"
             if medium in alive:
                 medium_known[pending_medium] = res
-                events.append(f"夜{day}：霊能者 {medium} は、処刑された {pending_medium} が「{res}」と知った")
+                medium_day[pending_medium] = pending_day
+                if ISL:
+                    events.append(f"夜{day}：波読み {medium} は、追放された {pending_medium} が「{res}」という波の知らせを受けた")
+                else:
+                    events.append(f"夜{day}：霊能者 {medium} は、処刑された {pending_medium} が「{res}」と知った")
             else:
-                events.append(f"夜{day}：処刑された {pending_medium} の霊能結果は「{res}」だったが、霊能者は既に死亡していた")
+                if ISL:
+                    events.append(f"夜{day}：追放された {pending_medium} の波の知らせは「{res}」だったが、波読みは既に倒れていた")
+                else:
+                    events.append(f"夜{day}：処刑された {pending_medium} の霊能結果は「{res}」だったが、霊能者は既に死亡していた")
             pending_medium = None
         peaceful = day == 1 and PEACEFUL_NIGHT1["enabled"]
         if peaceful:
             # 初夜平和（--peaceful-night1）：襲撃・守護はなく、占いだけが行われる。
-            log.append(f"{day}日目の朝：昨夜は平和な夜で、誰も襲われませんでした。")
+            if ISL:
+                log.append(f"{day}日目の朝：昨夜は静かな夜で、誰も襲われませんでした。人喰いたちは、まだ新しい体になじんでいないようです。")
+            else:
+                log.append(f"{day}日目の朝：昨夜は平和な夜で、誰も襲われませんでした。")
         else:
             victim = None
             protected = None
@@ -493,27 +614,39 @@ def main(argv=None):
                 plist = [proposals[w] for w in live_wolves]
                 if len(plist) == 1:
                     victim = plist[0]
-                    events.append(f"夜{day}：人狼の襲撃提案 {live_wolves[0]}→{victim}（生存人狼1人）→襲撃先 {victim}")
+                    events.append(f"夜{day}：{'人喰い' if ISL else '人狼'}の襲撃提案 {live_wolves[0]}→{victim}（生存{'人喰い' if ISL else '人狼'}1人）→襲撃先 {victim}")
                 elif plist[0] == plist[1]:
                     victim = plist[0]
-                    events.append(f"夜{day}：人狼の襲撃提案 {live_wolves[0]}→{plist[0]}、{live_wolves[1]}→{plist[1]}。一致→襲撃先 {victim}")
+                    events.append(f"夜{day}：{'人喰い' if ISL else '人狼'}の襲撃提案 {live_wolves[0]}→{plist[0]}、{live_wolves[1]}→{plist[1]}。一致→襲撃先 {victim}")
                 else:
                     victim = rng.choice(plist)
-                    events.append(f"夜{day}：人狼の襲撃提案 {live_wolves[0]}→{plist[0]}、{live_wolves[1]}→{plist[1]}。不一致のため抽選→襲撃先 {victim}")
+                    events.append(f"夜{day}：{'人喰い' if ISL else '人狼'}の襲撃提案 {live_wolves[0]}→{plist[0]}、{live_wolves[1]}→{plist[1]}。不一致のため抽選→襲撃先 {victim}")
             if knight in alive:
                 kcands = [n for n in alive if n != last_protected] or list(alive)
-                t = ask(knight, f"【夜{day}】今夜守る相手を1人選んでください。候補：{'、'.join(kcands)}。"
-                                f"理由を短く述べてから、最後に「守護：名前」の形で書いてください。", "action")
+                if ISL:
+                    ask_k = (f"【夜{day}】今夜見張る寝床の相手を1人選んでください（自分も可、前夜と同じ人は不可）。候補：{'、'.join(kcands)}。"
+                             f"理由を短く述べてから、最後に「守護：名前」の形で書いてください。")
+                else:
+                    ask_k = (f"【夜{day}】今夜守る相手を1人選んでください。候補：{'、'.join(kcands)}。"
+                             f"理由を短く述べてから、最後に「守護：名前」の形で書いてください。")
+                t = ask(knight, ask_k, "action")
                 protected = choose(t, kcands)
             last_protected = protected
             if victim is not None:
                 if protected is not None and victim == protected:
-                    log.append(f"{day}日目の朝：昨夜は襲撃がありましたが、騎士の守護により誰も犠牲になりませんでした。")
-                    events.append(f"夜{day}：騎士 {knight} が {protected} を守り、襲撃は失敗した")
+                    if ISL:
+                        log.append(f"{day}日目の朝：昨夜は人喰いが動きましたが、守り人の見張りのおかげで誰も倒れませんでした。")
+                        events.append(f"夜{day}：守り人 {knight} が {protected} を見張り、襲撃は失敗した")
+                    else:
+                        log.append(f"{day}日目の朝：昨夜は襲撃がありましたが、騎士の守護により誰も犠牲になりませんでした。")
+                        events.append(f"夜{day}：騎士 {knight} が {protected} を守り、襲撃は失敗した")
                 else:
                     alive.remove(victim)
-                    log.append(f"{day}日目の朝：{victim} が無残な姿で発見されました。")
-                    events.append(f"夜{day}：{victim} が襲撃で死亡（守護先：{protected or 'なし'}）")
+                    if ISL:
+                        log.append(f"{day}日目の朝：{victim}さんが、寝床で冷たくなっているのが見つかりました。")
+                    else:
+                        log.append(f"{day}日目の朝：{victim} が無残な姿で発見されました。")
+                    events.append(f"夜{day}：{victim} が襲撃で{'倒れた' if ISL else '死亡'}（{'見張り先' if ISL else '守護先'}：{protected or 'なし'}）")
                     # 狩人は襲撃で死んでも道連れできる。勝敗判定は道連れの後。
                     if victim == hunter:
                         hunter_shot()
@@ -523,20 +656,44 @@ def main(argv=None):
         if seer in alive:
             cands = [n for n in alive if n != seer and n not in seer_known]
             if cands:
-                t = ask(seer, f"【夜{day}】今夜占う相手を1人選んでください。候補：{'、'.join(cands)}。"
-                              f"最後に「占い：名前」の形で書いてください。", "action")
+                if ISL:
+                    ask_s = (f"【夜{day}】今夜、焚き火の前で影を確かめる相手を1人選んでください。候補：{'、'.join(cands)}。"
+                             f"最後に「占い：名前」の形で書いてください。")
+                else:
+                    ask_s = (f"【夜{day}】今夜占う相手を1人選んでください。候補：{'、'.join(cands)}。"
+                             f"最後に「占い：名前」の形で書いてください。")
+                t = ask(seer, ask_s, "action")
                 target = choose(t, cands)
-                # 狂人は人狼ではないので「村人」（白）と出る。
-                seer_known[target] = "人狼" if role_of[target] == "人狼" else "村人"
+                # 狂人は人狼ではないので「村人」（白）と出る。island では「人喰いではない」（影が映った）。
+                if ISL:
+                    seer_known[target] = ("人喰い（影が映らなかった）" if role_of[target] == "人狼"
+                                          else "人喰いではない（影が映った）")
+                else:
+                    seer_known[target] = "人狼" if role_of[target] == "人狼" else "村人"
         LIVE.phase("day")     # 観戦画面：占い（朝の発表の後に呼ばれる夜の行動）の後、議論開始行の前
-        log.append(f"{day}日目の議論を始めます。生存者：{'、'.join(alive)}。")
+        if ISL:
+            log.append(f"{day}日目の議論を始めます。焚き火のまわりに、生き残った{len(alive)}人が集まりました。生存者：{'、'.join(alive)}。")
+        else:
+            log.append(f"{day}日目の議論を始めます。生存者：{'、'.join(alive)}。")
         speak_order = list(alive)
         rng.shuffle(speak_order)
         log.append(f"（発言順：{'、'.join(speak_order)}）")
         for name in speak_order:
             user = (f"現在の公開ログ：\n{public_log()}\n\n"
-                    f"{name}の発言です。100文字以内で、自分の考え（誰が怪しいか等）を述べてください。"
-                    f"自分の役職は明かさないでください。")
+                    f"{name}の発言です。100文字以内で、自分の考え（誰が怪しいか等）を述べてください。")
+            if not ISL:
+                user += "自分の役職は明かさないでください。"
+            elif day >= 2 and role_of[name] == "人狼":
+                # 2日目以降：人喰い席には名乗り誘導を出さず、自白禁止を出す。
+                user += ("あなたは人喰いです。自分の正体は絶対に明かしてはいけません。自白は敗北に直結します。相方の名前も出してはいけません。"
+                         "他の人が名乗った場合は、正体が割れない範囲で村の役職のふりをするなどして対応してください。")
+            elif day >= 2:
+                # 2日目以降：人喰い以外には、名乗ってもよいという誘導を足す。
+                user += ("役職を名乗る（カミングアウトする）ことは、このゲームでは有効な手段のひとつです。"
+                         "場の状況を見て、自分の役職や夜に得た情報（火読みの結果など）を公開した方が有利だと判断したら、発言の中で名乗ってください。"
+                         "名乗らない選択も自由です。")
+            else:
+                user += "自分の役職は明かさないでください。"
             t = ask(name, user)
             t = re.sub(r"\s+", " ", t)[:220]
             log.append(f"{name}：{t}")
@@ -544,7 +701,7 @@ def main(argv=None):
         for name in list(alive):
             cands = [n for n in alive if n != name]
             user = (f"現在の公開ログ：\n{public_log()}\n\n"
-                    f"投票です。人狼だと思う人を1人選び、理由を短く述べてから、"
+                    f"投票です。{'人喰い' if ISL else '人狼'}だと思う人を1人選び、理由を短く述べてから、"
                     f"最後に「投票：名前」の形で書いてください。候補：{'、'.join(cands)}。")
             t = ask(name, user, "action")
             v = choose(t, cands)
@@ -556,21 +713,38 @@ def main(argv=None):
         top = max(tally.values())
         executed = rng.choice([n for n, c in tally.items() if c == top])
         alive.remove(executed)
-        log.append(f"投票の結果、{executed} が処刑されました。{executed} の役職は「{role_of[executed]}」でした。")
+        if ISL:
+            log.append(f"投票の結果、{executed}さんが追放されました。筏に乗せられ、沖へ送り出された{executed}さんは「{dn(role_of[executed])}」でした。")
+        else:
+            log.append(f"投票の結果、{executed} が処刑されました。{executed} の役職は「{role_of[executed]}」でした。")
         pending_medium = executed
+        pending_day = day
         if executed == hunter:
             hunter_shot()
         winner = check_winner()
 
     if pending_medium is not None:
-        res = "人狼だった" if role_of[pending_medium] == "人狼" else "人狼ではなかった"
-        events.append(f"終了時：処刑された {pending_medium} の霊能結果は「{res}」（夜を待たずに試合が終了したため霊能者へは未伝達）")
-    roles_line = "、".join(f"{n}＝{role_of[n]}" for n in names)
+        if ISL:
+            res = "人喰いだった" if role_of[pending_medium] == "人狼" else "人喰いではなかった"
+            events.append(f"終了時：追放された {pending_medium} の波の知らせは「{res}」（夜を待たずに試合が終了したため波読みへは未伝達）")
+        else:
+            res = "人狼だった" if role_of[pending_medium] == "人狼" else "人狼ではなかった"
+            events.append(f"終了時：処刑された {pending_medium} の霊能結果は「{res}」（夜を待たずに試合が終了したため霊能者へは未伝達）")
+    roles_line = "、".join(f"{n}＝{dn(role_of[n])}" for n in names)
+    if ISL and winner == village_winner:
+        log.append("人喰いは2人とも島からいなくなりました。その夜、残った人たちが上げたのろしに救助の船が気づきます。漂流者側の勝利です。")
+    elif ISL and winner == wolf_winner:
+        log.append("人喰いと、人喰い以外の生存者が同じ数になりました。焚き火は消え、もう誰も人喰いを止められません。人喰い側の勝利です。")
     log.append(f"勝者：{winner}。役職内訳：{roles_line}。")
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    md = [f"# LLM人狼（10人制） ログ（seed={seed}）", "",
-          f"- 人狼：{'・'.join(wolves)}／狂人：{madman}／占い師：{seer}／騎士：{knight}／狩人：{hunter}／霊能者：{medium}",
-          f"- 配役：" + "、".join(f"{n}＝{role_of[n]}（{short(model_of[n])}）" for n in names),
+    if ISL:
+        md_head = [f"# LLM人狼（10人制・孤島編） ログ（seed={seed}）", "",
+                   f"- 人喰い：{'・'.join(wolves)}／魅入られ：{madman}／火読み：{seer}／守り人：{knight}／罠師：{hunter}／波読み：{medium}"]
+    else:
+        md_head = [f"# LLM人狼（10人制） ログ（seed={seed}）", "",
+                   f"- 人狼：{'・'.join(wolves)}／狂人：{madman}／占い師：{seer}／騎士：{knight}／狩人：{hunter}／霊能者：{medium}"]
+    md = md_head + [
+          f"- 配役：" + "、".join(f"{n}＝{dn(role_of[n])}（{short(model_of[n])}）" for n in names),
           f"- 勝者：{winner}（{day}日目で終了）",
           f"- 初夜：{'平和（襲撃・守護なし、占いのみ）' if PEACEFUL_NIGHT1['enabled'] else '襲撃あり'}", ""]
     if random_cast:
@@ -593,18 +767,20 @@ def main(argv=None):
                   f"completion={s['completion_tokens']}, reasoning={s['reasoning_tokens']}{flags}")
     prefix = os.path.join(LOG_DIR, "werewolf10-log")
     os.makedirs(LOG_DIR, exist_ok=True)
-    path = f"{prefix}-{stamp}.md"
+    fsuffix = "-island" if ISL else ""   # island の出力ファイル名には -island を付ける（村版は従来どおり）
+    path = f"{prefix}-{stamp}{fsuffix}.md"
     open(path, "w", encoding="utf-8").write("\n".join(md))
-    json.dump({"seed": seed, "game": "werewolf10",
-               "composition": {"人狼": 2, "狂人": 1, "占い師": 1, "騎士": 1, "狩人": 1, "霊能者": 1, "村人": 3},
-               "roles": role_of, "winner": winner, "days": day,
+    composition = {"人狼": 2, "狂人": 1, "占い師": 1, "騎士": 1, "狩人": 1, "霊能者": 1, "村人": 3}
+    json.dump({"seed": seed, "game": "werewolf10", "scenario": SCENARIO["name"],
+               "composition": {dn(k): v for k, v in composition.items()},
+               "roles": {n: dn(r) for n, r in role_of.items()}, "winner": winner, "days": day,
                "random_cast": random_cast,
                "peaceful_night1": PEACEFUL_NIGHT1["enabled"],
                "night1_attack": not PEACEFUL_NIGHT1["enabled"],
                "models": {n: short(model_of[n]) for n in names},
                "budgets": {short(m): b for m, b in BUDGETS.items()},
                "summary": summary, "log": log, "events": events, "stats": stats},
-              open(f"{prefix}-{stamp}.json", "w", encoding="utf-8"),
+              open(f"{prefix}-{stamp}{fsuffix}.json", "w", encoding="utf-8"),
               ensure_ascii=False, indent=1)
     LIVE.finish(winner=winner)   # 観戦画面：md/json を書いた後
     print("\n".join(md))

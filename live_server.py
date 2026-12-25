@@ -85,11 +85,25 @@ def make_handler(root: str, live_dir: str, characters_dir: str, html_path: str |
                 ctype += "; charset=utf-8"
             self._send(200, body, ctype, head_only)
 
+        def _html(self, path: str | None, head_only: bool):
+            # 環境変数 WEREWOLF_SCENARIO（village / island）を live.html の data-scenario に埋める。
+            # 未設定・不明な値なら何もしない（live.html 側の既定＝村版。state.json の scenario が来れば自動で切り替わる）。
+            scenario = (os.environ.get("WEREWOLF_SCENARIO") or "").strip().lower()
+            if scenario not in ("village", "island") or not path or not os.path.isfile(path):
+                return self._file(path, head_only)
+            try:
+                with open(path, "rb") as f:
+                    body = f.read()
+            except OSError:
+                return self._not_found(head_only)
+            body = body.replace(b'data-scenario=""', f'data-scenario="{scenario}"'.encode(), 1)
+            self._send(200, body, "text/html; charset=utf-8", head_only)
+
         def _route(self, head_only: bool):
             path = urllib.parse.urlsplit(self.path).path
             path = urllib.parse.unquote(path)
             if path in ("/", "/index.html", "/live.html"):
-                return self._file(html_path or find_html(root, live_dir), head_only)
+                return self._html(html_path or find_html(root, live_dir), head_only)
             if path == "/state.json":
                 return self._file(os.path.join(live_dir, "state.json"), head_only, json_404=True)
             if path.startswith("/live/"):

@@ -132,6 +132,40 @@ Connections to the LLM server are made directly, without using the environment's
 
 Even when the spoiler display is OFF, `live/state.json` contains **everyone's roles (`roles`) and night action choices (`night_actions`) as-is**. They are only hidden on screen. If you start the server with `--host 0.0.0.0`, anyone on the same network can open and read `http://<this PC>:<port>/state.json`. Please be careful when using it for streaming or for spectating a match.
 
+## Deserted Island scenario (`--scenario island`)
+
+A scenario set on a deserted island. A ship sinks in a storm and 10 people wash up on the beach of a nameless island. Two of them have already been replaced by the island's monsters, the "man-eaters" (人喰い). The 10 characters and their portraits are the same as in the standard (village) game. The game text is in Japanese.
+
+| Village role | Island role | Count |
+|---|---|---|
+| Werewolf | 人喰い (Man-eater) | 2 |
+| Madman | 魅入られ (the Bewitched) | 1 |
+| Seer | 火読み (Fire reader: checks a person's shadow by the campfire) | 1 |
+| Knight | 守り人 (Keeper: watches over someone's bedside) | 1 |
+| Hunter | 罠師 (Trapper: a last trap takes someone down with them) | 1 |
+| Medium | 波読み (Wave reader: reads the news from the waves) | 1 |
+| Villager | 漂流者 (Castaway) | 3 |
+
+Instead of being executed, the person voted out is put on a raft and sent away from the island. The winner is either the castaways' side (漂流者側) or the man-eaters' side (人喰い側). The game logic (attacks, guarding, voting, and so on) is the same as in the village game. Besides the names and wording, the instructions given to players differ in these ways:
+
+- Players other than the man-eaters are told that from day 2 they may reveal their role and what they learned at night if they judge it advantageous (and are encouraged that they may do so in discussion).
+- The man-eaters are repeatedly told never to reveal their identity or their partner's name.
+
+### How to run
+
+```
+python3 werewolf10.py 42 --scenario island
+python3 werewolf10.py 42 (model ID) --scenario island   # development mode (one model for all seats)
+```
+
+You can also select it with the environment variable `WEREWOLF_SCENARIO=island` (the argument takes precedence). All other arguments and environment variables are the same as in the village game. Log file names get an `-island` suffix.
+
+The spectator screen (`live_server.py`) switches to the island colors and labels automatically once it reads the game's `state.json`. To switch it before the game starts, start `live_server.py` with `WEREWOLF_SCENARIO=island` set.
+
+### License
+
+Same as for the village game. The code is under the Apache License 2.0. The portraits (`characters/`) are not covered by the code license; see "About the portraits" and "License" below.
+
 ## About the portraits
 
 The 10 portraits in `characters/` (such as `ren.webp`) are **images generated and edited with Meta AI**. Each image retains, as-is, the provenance information embedded by the generator (a C2PA signature and `DigitalSourceType = trainedAlgorithmicMedia` in XMP). According to the C2PA records, 6 images are "created", and 4 images — `gorou.webp`, `noa.webp`, `riku.webp`, and `yui.webp` — are "edits of an original image" (for `yui.webp`, the original image is also recorded as having been generated with Meta AI).

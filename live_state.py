@@ -130,6 +130,7 @@ class LiveState:
         self.enabled = enabled
         self.fsync = fsync
         self._bound = False
+        self.scenario = None   # 任意：シナリオ名（"village" / "island"）。観戦画面がスキンの切り替えに使う
         self._seq = 0
         self._warned = False
         self._thinking = None
@@ -301,6 +302,7 @@ class LiveState:
         started = self._started_at or time.time()
         return {
             "version": STATE_VERSION,
+            "scenario": self.scenario,
             "game_id": f"{int(started * 1000)}-{seed}",
             "status": self._status,
             "seed": seed,
